@@ -144,6 +144,15 @@ For scripts, the same data is available over plain HTTP (e.g. `curl http://smart
 
 The WebSocket frame format is documented in `src/live/LiveSocket.h`.
 
+### PC viewer with a 3D cane (`viewer/index.html`)
+
+The same dashboard as a file on your computer, plus a live 3D view of the cane. Open `Firmware/viewer/index.html` directly in a browser (no server, no internet needed) on a machine on the same network as the cane, and type the cane's address in the header (`smartcane.local` by default, remembered; `index.html?host=192.168.4.1` also works). It talks to the unmodified `live` firmware over its WebSocket.
+
+- **3D view**: a minimal quad cane (two-step telescopic shaft, thick D handle and four arched legs with tips, as plain smooth tubes in one grey) drawn by a small renderer built into the page: metal shading with highlights on a dark stage, a fading floor grid and contact shadow. A cyan arc shows the tilt from the dashed upright reference, and a fading trail follows the handle over the last 1.5 s. Drag to orbit, scroll to zoom.
+- **Orientation**: accelerometer and gyroscope are fused with a Madgwick filter. The gyroscope bias is learned while the cane rests. There is no magnetometer, so tilt is absolute but heading slowly drifts.
+- **Align** (key A): takes the current pose as "upright, facing forward", so the IMU's mounting on the shaft does not matter. It runs automatically 1.5 s after connecting. Hold the cane vertical when pressing it, and press it again to reset heading drift. The readout shows the shaft's tilt from vertical and the direction it leans, relative to the handle's direction at Align.
+- **Plots and recordings**: identical to the on-device page.
+
 The `live` and `cane` environments flash the same board: to go back to recording to SD, run `pio run -e cane -t upload`.
 
 ## Related: `distance_test`
