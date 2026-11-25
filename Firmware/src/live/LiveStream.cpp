@@ -58,16 +58,81 @@ void LiveStream::run() {
     acquire(s);
     const uint32_t took = static_cast<uint32_t>(esp_timer_get_time() - s.tUs);
 
-    portENTER_CRITICAL(&mux_);
-    if (took > acquireMaxUs_) acquireMaxUs_ = took;
-    portEXIT_CRITICAL(&mux_);
+    // Gestures from the button, merged with commands queued over HTTP.
+    const ButtonEvent gesture = button_ ? button_->update() : ButtonEvent::None;
 
     portENTER_CRITICAL(&mux_);
-    s.seq = head_;
-    ring_[head_ % kCapacity] = s;
-    head_ = head_ + 1;
+    if (took > acquireMaxUs_) acquireMaxUs_ = took;
+    uint8_t cmd = pendingCmd_;
+    int8_t stopAnn = pendingStopAnn_;
+    pendingCmd_ = 0;
     portEXIT_CRITICAL(&mux_);
+
+    const uint32_t seq = head_;  // only this task writes head_
+    bool buttonMark = false;
+    switch (gesture) {
+      case ButtonEvent::Click:
+        if (recording_) buttonMark = true; else cmd |= kCmdStart;
+        break;
+      case ButtonEvent::DoubleClick:
+        if (recording_) { cmd |= kCmdStop; stopAnn = 1; }
+        break;
+      case ButtonEvent::LongPress:
+        if (recording_) { cmd |= kCmdStop; stopAnn = 0; }
+        break;
+      default:
+        break;
+    }
+    // A click is only reported ~kDoubleClickMs after release; anchor the
+    // mark to the sample taken when the button actually went down.
+    uint32_t markSeq = seq;
+    if (buttonMark) {
+      markSeq = seqNearestTime(static_cast<int64_t>(button_->lastPressMs()) * 1000, seq);
+      if (markSeq < recStartSeq_) markSeq = recStartSeq_;
+    }
+
+    portENTER_CRITICAL(&mux_);
+    auto push = [this](LiveEventType type, uint32_t evSeq, int8_t ann) {
+      events_[nextEventId_ % kEventCapacity] = {nextEventId_, evSeq, session_, type, ann};
+      nextEventId_++;
+    };
+    if ((cmd & kCmdStart) && !recording_) {
+      recording_ = true;
+      session_++;
+      recStartSeq_ = seq;
+      push(LiveEventType::Start, seq, -1);
+    }
+    if (recording_ && (buttonMark || (cmd & kCmdMark))) {
+      push(LiveEventType::Mark, buttonMark ? markSeq : seq, -1);
+    }
+    if ((cmd & kCmdStop) && recording_) {
+      recording_ = false;
+      push(LiveEventType::Stop, seq, stopAnn);
+    }
+    s.seq = seq;
+    s.flags = recording_ ? kFlagRecording : 0;
+    ring_[seq % kCapacity] = s;
+    head_ = seq + 1;
+    portEXIT_CRITICAL(&mux_);
+
+    if (cmd || gesture != ButtonEvent::None) {
+      Serial.printf("[Live] %s session %lu (seq %lu)\n", recording_ ? "recording" : "idle",
+                    static_cast<unsigned long>(session_), static_cast<unsigned long>(seq));
+    }
   }
+}
+
+// Newest retained sample whose timestamp is <= tUs (the press time), or the
+// oldest retained one if the press is older than the buffer.
+uint32_t LiveStream::seqNearestTime(int64_t tUs, uint32_t newestSeq) const {
+  const uint32_t oldest = newestSeq > kCapacity - 1 ? newestSeq - (kCapacity - 1) : 0;
+  uint32_t s = newestSeq;
+  while (s > oldest) {
+    const uint32_t prev = s - 1;
+    if (ring_[prev % kCapacity].tUs <= tUs) return prev;
+    s = prev;
+  }
+  return oldest;
 }
 
 void LiveStream::acquire(LiveSample &s) {
@@ -100,6 +165,43 @@ void LiveStream::acquire(LiveSample &s) {
     lastDistanceMm_ = static_cast<int16_t>(constrain(distance_.get(), 0.0f, 32767.0f));
   }
   s.distMm = lastDistanceMm_;
+}
+
+void LiveStream::requestStart() {
+  portENTER_CRITICAL(&mux_);
+  pendingCmd_ |= kCmdStart;
+  portEXIT_CRITICAL(&mux_);
+}
+
+void LiveStream::requestStop(int8_t annotation) {
+  portENTER_CRITICAL(&mux_);
+  pendingCmd_ |= kCmdStop;
+  pendingStopAnn_ = annotation;
+  portEXIT_CRITICAL(&mux_);
+}
+
+void LiveStream::requestMark() {
+  portENTER_CRITICAL(&mux_);
+  pendingCmd_ |= kCmdMark;
+  portEXIT_CRITICAL(&mux_);
+}
+
+LiveStream::RecState LiveStream::recState() const {
+  portENTER_CRITICAL(&mux_);
+  const RecState st{recording_, session_, recStartSeq_, nextEventId_ - 1};
+  portEXIT_CRITICAL(&mux_);
+  return st;
+}
+
+size_t LiveStream::copyEvents(uint32_t afterId, LiveEvent *out, size_t maxCount) const {
+  portENTER_CRITICAL(&mux_);
+  const uint32_t last = nextEventId_ - 1;
+  const uint32_t oldest = last > kEventCapacity ? last - kEventCapacity + 1 : 1;
+  uint32_t id = afterId + 1 < oldest ? oldest : afterId + 1;
+  size_t n = 0;
+  for (; id <= last && n < maxCount; id++) out[n++] = events_[id % kEventCapacity];
+  portEXIT_CRITICAL(&mux_);
+  return n;
 }
 
 uint32_t LiveStream::takeAcquireMaxUs() {

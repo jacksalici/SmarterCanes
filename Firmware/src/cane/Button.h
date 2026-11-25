@@ -16,6 +16,10 @@ public:
 
   void begin();
   ButtonEvent update();
+  // millis() of the press edge (from the interrupt, not the debounced poll)
+  // that began the most recent gesture - for a Click, the moment the button
+  // went down, ~kDoubleClickMs + press duration before update() reports it.
+  unsigned long lastPressMs() const { return pressEdgeMs_; }
 
 private:
   static constexpr unsigned long kDebounceMs = 30;
@@ -30,6 +34,7 @@ private:
 
   bool stableState_ = false;
   unsigned long pressStartMs_ = 0;
+  unsigned long pressEdgeMs_ = 0;
   unsigned long lastClickMs_ = 0;
   bool longPressFired_ = false;
   bool clickPending_ = false;

@@ -117,7 +117,7 @@ layout, and the `annY` annotation.
 
 ## Live dashboard (`live`)
 
-A separate PlatformIO environment, independent of the recorder (no SD logging, no button), that streams the IMU over WiFi to a real-time plotting page:
+A separate PlatformIO environment, independent of the recorder (no SD logging), that streams the IMU over WiFi to a real-time plotting page and lets the push button drive recording sessions that the page captures:
 
 ```bash
 pio run -e live -t upload
@@ -127,14 +127,18 @@ pio run -e live -t upload
 - **Sampling**: 100 Hz (10 ms) on a dedicated FreeRTOS task (`vTaskDelayUntil`), with the same sensor configuration as the recorder (ISM330DLC ODR 104 Hz, ±2 g, ±2000 dps; distance held at its last reading, `-1` if none). HTTP handling can never delay a sample; late wake-ups are counted as *overruns*. The six axes are read in one 12-byte I2C burst (~2 ms) instead of the driver's `Get_X_Axes()`/`Get_G_Axes()`, which issue one transaction per byte (~8 ms per sample, measured), using the same conversion as the driver so values are bit-identical to the recorder's. Measured over 120 s on the device: 100.000 Hz, Δt SD 0.27 ms, 0 overruns, 0 lost samples.
 - **Transport**: HTTP polling, not a push stream, because the radio link can drop. The device keeps the last 1024 samples (~10.2 s) in a sequence-numbered ring buffer. The page asks for `/samples?since=<seq>` about every 100 ms, so after a dropout it resumes from the last sample it received. **An outage shorter than ~10 s loses no data**; anything longer loses only what was overwritten, which the page counts and draws as a break in the line, never interpolated.
 - **Time axis**: the device's microsecond timestamps, not packet arrival times, so WiFi jitter does not distort the plotted signal.
-- **Page**: accelerometer (g), gyroscope (°/s) and distance (mm) strip charts (5/10/30 s window, auto or full-scale y). A hover crosshair is shared across the charts. The page also shows per-channel window statistics (mean/SD/min/max, plus |a|) and link health: effective sample rate, Δt jitter, round-trip time, lost samples, RSSI and sampler overruns. **Record → Save CSV** downloads a capture in the recorder's CSV format (`t_ms,ax_mg,…,dist_mm,event`, with **Mark event** setting `event=1`), so it can go straight into the Analyzer. Keys: Space = pause, M = mark. `/?win=30` opens with a 30 s window.
+- **Page**: accelerometer (g), gyroscope (°/s) and distance (mm) strip charts (5/10/30 s window, auto or full-scale y). A hover crosshair is shared across the charts. The page also shows per-channel window statistics (mean/SD/min/max, plus |a|) and link health: effective sample rate, Δt jitter, round-trip time, lost samples, RSSI and sampler overruns. Keys: Space = pause, M = mark. `/?win=30` opens with a 30 s window.
+- **Recording, synced with the button**: the push button uses the recorder's gestures. A click starts a session, or marks an event while recording. A double-click stops with annotation 1, a long press with annotation 0. The page's **Start / Stop / Mark** buttons send the same commands (`POST /control`; a Stop from the page carries annotation −1). The recording state lives on the device, in the sampling task, so the button and every open page always agree. It travels in the stream as a per-sample `rec` flag plus start/stop/mark events anchored to sample sequence numbers, so after a reconnect the page resyncs exactly. The timeline shades recording sessions and draws numbered marks. When a session stops, the page downloads it as a CSV in the recorder's format (`t_ms,ax_mg,…,dist_mm,event`, with `event=1` on marked samples), so it can go straight into the Analyzer, and lists any lost samples. Nothing is written to SD: a session is captured only by a page that is open while it runs.
+- **Status LED**: same meaning as in the recorder (the `StatusLed` class is shared): 3 blinks at boot, a short flash every 30 s while idle, one blink per second while recording, a quick double blink on a mark, a triple blink on stop, solid on only for a fault (IMU not responding). It does not indicate WiFi or page connections.
+- **Mark timing**: a click is only recognised once the double-click window (350 ms) after release has expired. The mark is therefore placed on the sample taken when the button went down, using the interrupt timestamp, not on the sample current when the click is recognised. (The `cane` recorder flags the next sample after recognition, i.e. ~0.4 s or more after the press.)
 
 HTTP API, for scripts (e.g. `curl http://smartcane.local/samples`):
 
 | Route | Response |
 |---|---|
-| `GET /samples?since=<seq>` | `#boot=<hex>,first=<seq>,next=<seq>,cap=1024,period_us=10000,overruns=<n>,acq_max_us=<us>,rssi=<dBm>,dist=<0\|1>` then one row per sample: `seq,t_us,ax_mg,ay_mg,az_mg,gx_mdps,gy_mdps,gz_mdps,dist_mm`. Pass the previous `next` as `since`. `first > since` means samples were lost. A changed `boot` means the device rebooted and `seq` restarted. |
-| | `acq_max_us` is the longest single acquisition since the previous request. |
+| `GET /samples?since=<seq>&ev=<id>` | `#boot=<hex>,first=<seq>,next=<seq>,cap=1024,period_us=10000,overruns=<n>,acq_max_us=<us>,rssi=<dBm>,dist=<0\|1>,rec=<0\|1>,session=<n>,rec_start=<seq>,ev=<last event id>`, then one `!id,seq,type,session,ann` line per event with id > `ev` (type 1 start, 2 stop, 3 mark), then one row per sample: `seq,t_us,ax_mg,ay_mg,az_mg,gx_mdps,gy_mdps,gz_mdps,dist_mm,rec`. Pass the previous `next`/`ev` back. `first > since` means samples were lost. A changed `boot` means the device rebooted and `seq` and event ids restarted. |
+| | `acq_max_us` is the longest single acquisition since the previous request. A session spans samples [start seq, stop seq). |
+| `POST /control?cmd=start\|stop\|mark` | Same as the button gestures (stop → annotation −1); `202`, applied on the next sample |
 | `GET /info` | JSON with the sensor configuration, buffer size, units and network mode |
 
 The `live` and `cane` environments flash the same board: to go back to recording, run `pio run -e cane -t upload`.

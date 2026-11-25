@@ -9,6 +9,9 @@
 // device's sequence number and microsecond timestamp, so the plot's time
 // axis is the device clock (network jitter does not distort the signal) and
 // missing samples show as breaks in the line, never as interpolated segments.
+// Recording sessions (cane button or the page's buttons) arrive as events
+// anchored to sample seqs; each session is captured from the stream and
+// downloaded as a recorder-format CSV when it stops.
 static const char kLivePage[] PROGMEM = R"HTML(<!doctype html>
 <html lang="en">
 <head>
@@ -78,6 +81,11 @@ th:first-child,td:first-child{text-align:left}
 td{text-align:right;padding:2px 0;border-top:1px solid var(--grid)}
 .cap{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .rec{color:var(--rec)}
+.caps{list-style:none;margin:8px 0 0;padding:0;font-size:12px}
+.caps li{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px solid var(--grid)}
+.caps a{color:var(--ink)}
+label.chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-top:6px}
+#recPill{color:var(--rec);font-weight:600}
 .note{font-size:12px;color:var(--ink2);margin:6px 0 0}
 footer{padding:0 20px 20px;font-size:12px;color:var(--ink2);max-width:1500px;margin:0 auto}
 </style>
@@ -86,6 +94,7 @@ footer{padding:0 20px 20px;font-size:12px;color:var(--ink2);max-width:1500px;mar
 <header>
   <h1>SmartCane <span>· live IMU</span></h1>
   <span class="pill" id="conn"><span class="dot" id="connDot"></span><span id="connText">Connecting…</span></span>
+  <span class="pill num" id="recPill" hidden><span class="dot" style="background:var(--rec)"></span><span id="recText">REC</span></span>
   <div class="controls">
     <div class="seg" id="win" role="group" aria-label="Time window">
       <button data-w="5">5 s</button><button data-w="10" aria-pressed="true">10 s</button><button data-w="30">30 s</button>
@@ -117,14 +126,15 @@ footer{padding:0 20px 20px;font-size:12px;color:var(--ink2);max-width:1500px;mar
       <p class="note">Over the visible window. Acc in g, gyro in °/s, distance in mm.</p>
     </div>
     <div class="card">
-      <h3>Capture</h3>
+      <h3>Recording</h3>
       <div class="cap">
-        <button class="btn" id="rec">● Record</button>
-        <button class="btn" id="mark" disabled title="M">Mark event</button>
-        <button class="btn" id="save" disabled>Save CSV</button>
+        <button class="btn" id="rec" disabled>● Start</button>
+        <button class="btn" id="mark" disabled title="M">Mark</button>
       </div>
-      <div class="num" id="capInfo">Not recording</div>
-      <p class="note">Saved in the recorder's CSV format (raw mg / mdps / mm, t_ms from capture start).</p>
+      <div class="num" id="capInfo">–</div>
+      <ul class="caps num" id="caps"></ul>
+      <label class="chk"><input type="checkbox" id="autoDl" checked> Download CSV when a session stops</label>
+      <p class="note">Synced with the cane button: click = start, or mark while recording · double-click = stop (ann 1) · long press = stop (ann 0); Stop here = ann −1. CSV in the recorder's format (raw mg / mdps / mm, event column from marks).</p>
     </div>
   </aside>
 </main>
@@ -136,14 +146,19 @@ const POLL_MS = 100, TIMEOUT_MS = 2500, BUF_CAP = 6000, STALE_MS = 5000;
 const NCH = 7; // ax ay az gx gy gz dist
 
 // ---- sample ring buffer (device time axis) ----
-const R = {seq:new Float64Array(BUF_CAP), t:new Float64Array(BUF_CAP), gap:new Uint8Array(BUF_CAP),
+const R = {seq:new Float64Array(BUF_CAP), t:new Float64Array(BUF_CAP), gap:new Uint8Array(BUF_CAP), rec:new Uint8Array(BUF_CAP),
   v:Array.from({length:NCH}, () => new Float32Array(BUF_CAP)), start:0, len:0};
 const at = i => (R.start + i) % BUF_CAP;
-function push(seq, t, vals, gap) {
+function push(seq, t, vals, gap, rec) {
   let k;
   if (R.len < BUF_CAP) { k = at(R.len); R.len++; } else { k = R.start; R.start = (R.start + 1) % BUF_CAP; }
-  R.seq[k] = seq; R.t[k] = t; R.gap[k] = gap;
+  R.seq[k] = seq; R.t[k] = t; R.gap[k] = gap; R.rec[k] = rec;
   for (let c = 0; c < NCH; c++) R.v[c][k] = vals[c];
+}
+function indexOfSeq(q) { // ring index of sample q, or -1
+  let lo = 0, hi = R.len;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (R.seq[at(m)] < q) lo = m + 1; else hi = m; }
+  return lo < R.len && R.seq[at(lo)] === q ? lo : -1;
 }
 function lowerBound(x) { // first i with t >= x
   let lo = 0, hi = R.len;
@@ -154,25 +169,42 @@ function lowerBound(x) { // first i with t >= x
 const S = {boot:null, since:null, lastSeq:null, t0:null, received:0, lost:0, rtt:null, rssi:null,
   overruns:0, distOk:true, lastOk:0, failures:0, paused:false, frozenEnd:0, win:10, full:false,
   hover:null, dirty:true};
-const CAP = {on:false, rows:[], lostAt:0, mark:false};
+const REC = {on:false, session:0, startSeq:0, ev:0, pending:0};
+const EVENTS = [];        // {id, seq, type: 1 start | 2 stop | 3 mark, session, ann, n}
+const SESS = new Map();   // session -> {startSeq, stopSeq, ann, rows, marks, capture, done, lost, partial}
+const DONE = [];          // finished captures, newest first
 
 // ---- network ----
 function ingest(text) {
-  const nl = text.indexOf('\n');
-  const head = nl < 0 ? text : text.slice(0, nl);
+  const lines = text.split('\n');
+  const head = lines[0];
   if (head[0] !== '#') throw new Error('bad response');
   const m = {};
   for (const kv of head.slice(1).split(',')) { const e = kv.indexOf('='); m[kv.slice(0, e)] = kv.slice(e + 1); }
-  if (m.boot !== S.boot) { // first contact, or the device rebooted: sequence restarts
-    R.start = R.len = 0; S.lastSeq = null; S.t0 = null; S.lost = 0; S.received = 0; S.boot = m.boot;
+  if (m.boot !== S.boot) {
+    // First contact, or the device rebooted (seq and event ids restart):
+    // drop everything and, after a reboot, re-request from scratch.
+    R.start = R.len = 0; S.lastSeq = null; S.t0 = null; S.lost = 0; S.received = 0;
+    EVENTS.length = 0; SESS.clear(); REC.ev = 0;
+    const reboot = S.boot !== null;
+    S.boot = m.boot;
+    if (reboot) { S.since = null; return; }
   }
+  const initial = S.lastSeq === null;
   S.rssi = +m.rssi; S.overruns = +m.overruns; S.distOk = m.dist === '1';
+  REC.on = m.rec === '1'; REC.session = +m.session; REC.startSeq = +m.rec_start;
   const vals = new Array(NCH);
-  const lines = nl < 0 ? [] : text.slice(nl + 1).split('\n');
-  for (const line of lines) {
+  let rowsBegun = false;
+  for (const line of lines.slice(1)) {
     if (!line) continue;
+    if (line[0] === '!') { onEvent(line.slice(1).split(',').map(Number), initial); continue; }
+    if (!rowsBegun) {
+      rowsBegun = true;
+      // Recording in progress whose Start event is no longer retained.
+      if (REC.on && !SESS.has(REC.session)) newSession(REC.session, REC.startSeq);
+    }
     const f = line.split(',');
-    if (f.length !== 9) continue;
+    if (f.length !== 10) continue;
     const seq = +f[0];
     if (S.lastSeq !== null && seq <= S.lastSeq) continue;
     let gap = 0;
@@ -180,17 +212,84 @@ function ingest(text) {
     S.lastSeq = seq; S.received++;
     const tUs = +f[1];
     if (S.t0 === null) S.t0 = tUs;
-    const d = +f[8];
+    const d = +f[8], rec = +f[9];
     vals[0] = f[2] / 1000; vals[1] = f[3] / 1000; vals[2] = f[4] / 1000;  // mg -> g
     vals[3] = f[5] / 1000; vals[4] = f[6] / 1000; vals[5] = f[7] / 1000;  // mdps -> dps
     vals[6] = d < 0 ? NaN : d;
-    push(seq, (tUs - S.t0) / 1e6, vals, gap);
-    if (CAP.on) {
-      CAP.rows.push([tUs, +f[2], +f[3], +f[4], +f[5], +f[6], +f[7], d, CAP.mark ? 1 : 0]);
-      CAP.mark = false;
+    push(seq, (tUs - S.t0) / 1e6, vals, gap, rec);
+    if (rec) {
+      for (const ss of SESS.values()) {
+        if (ss.capture && !ss.done && seq >= ss.startSeq && (ss.stopSeq === null || seq < ss.stopSeq)) {
+          ss.rows.push([seq, tUs, +f[2], +f[3], +f[4], +f[5], +f[6], +f[7], d]);
+          break;
+        }
+      }
     }
   }
+  REC.ev = +m.ev;
   S.since = +m.next;
+  if (REC.pending && (REC.on !== REC.pendingFrom || performance.now() > REC.pending)) REC.pending = 0;
+  finalizeSessions();
+}
+
+function newSession(session, startSeq) {
+  const ss = {session, startSeq, stopSeq:null, ann:null, rows:[], marks:new Set(), nMarks:0,
+    capture:true, done:false};
+  SESS.set(session, ss);
+  return ss;
+}
+
+function onEvent([id, seq, type, session, ann], initial) {
+  if (EVENTS.length && id <= EVENTS[EVENTS.length - 1].id) return;
+  let ss = SESS.get(session);
+  if (type === 1) ss = newSession(session, seq);
+  else if (!ss) { ss = newSession(session, seq); ss.capture = false; } // started before our history
+  const e = {id, seq, type, session, ann, n:0};
+  if (type === 2) {
+    ss.stopSeq = seq; ss.ann = ann;
+    if (initial) ss.capture = false;  // finished before this page connected: history only
+  } else if (type === 3) {
+    ss.marks.add(seq); e.n = ++ss.nMarks;
+  }
+  EVENTS.push(e);
+  if (EVENTS.length > 1000) EVENTS.shift();
+}
+
+function finalizeSessions() {
+  for (const ss of SESS.values()) {
+    if (!ss.capture || ss.done || ss.stopSeq === null || S.lastSeq === null || S.lastSeq < ss.stopSeq - 1) continue;
+    ss.done = true;
+    const expected = ss.stopSeq - ss.startSeq;
+    ss.lost = expected - ss.rows.length;
+    ss.partial = !ss.rows.length || ss.rows[0][0] > ss.startSeq;
+    ss.dur = expected * 0.01;
+    DONE.unshift(ss);
+    renderCaps();
+    if ($('autoDl').checked && ss.rows.length) download(ss);
+  }
+}
+
+function csvOf(ss) {
+  const t0 = ss.rows[0][1];
+  const out = ['t_ms,ax_mg,ay_mg,az_mg,gx_mdps,gy_mdps,gz_mdps,dist_mm,event'];
+  for (const r of ss.rows)
+    out.push([Math.round((r[1] - t0) / 1000), r[2], r[3], r[4], r[5], r[6], r[7], r[8], ss.marks.has(r[0]) ? 1 : 0].join(','));
+  return out.join('\n') + '\n';
+}
+function download(ss) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csvOf(ss)], {type:'text/csv'}));
+  const d = new Date(), p = x => String(x).padStart(2, '0');
+  a.download = `live_s${ss.session}_ann${ss.ann}${ss.partial ? '_partial' : ''}_` +
+    `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function renderCaps() {
+  $('caps').innerHTML = DONE.slice(0, 8).map((ss, i) =>
+    `<li><span>s${ss.session} · ${ss.dur.toFixed(1)} s · ${ss.nMarks} mark${ss.nMarks === 1 ? '' : 's'} · ann ${ss.ann}` +
+    `${ss.lost ? ` · <span class="rec">${ss.lost} lost${ss.partial ? ' (partial)' : ''}</span>` : ''}</span>` +
+    `<a href="#" data-i="${i}">CSV</a></li>`).join('');
 }
 
 async function poll() {
@@ -198,7 +297,8 @@ async function poll() {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
   try {
-    const r = await fetch(S.since === null ? 'samples' : 'samples?since=' + S.since, {cache:'no-store', signal:ctl.signal});
+    const q = S.since === null ? '' : `?since=${S.since}&ev=${REC.ev}`;
+    const r = await fetch('samples' + q, {cache:'no-store', signal:ctl.signal});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const txt = await r.text();
     const rtt = performance.now() - t0;
@@ -236,7 +336,7 @@ const PANELS = [
 let css = {};
 function readColors() {
   const cs = getComputedStyle(document.documentElement);
-  for (const k of ['--surface','--ink','--ink2','--grid','--axis','--s1','--s2','--s3','--s7','--good','--warn','--crit'])
+  for (const k of ['--surface','--ink','--ink2','--grid','--axis','--s1','--s2','--s3','--s7','--good','--warn','--crit','--rec'])
     css[k] = cs.getPropertyValue(k).trim();
   S.dirty = true;
 }
@@ -330,8 +430,21 @@ function drawPanel(P, v, i0, i1) {
     g.fillText(s === 0 ? '0 s' : '−' + s + ' s', Math.min(Math.max(px, M.l + 10), M.l + pw - 12), M.t + ph + 4);
   }
 
-  // series: min/max decimation per pixel column when dense, so peaks are never dropped
   g.save(); g.beginPath(); g.rect(M.l, M.t, pw, ph); g.clip();
+  // recording sessions: shaded bands from the per-sample flag
+  g.fillStyle = css['--rec']; g.globalAlpha = 0.10;
+  let runStart = null;
+  for (let i = i0; i <= i1; i++) {
+    const on = i < i1 && R.rec[at(i)];
+    if (on && runStart === null) runStart = R.t[at(i)];
+    if (!on && runStart !== null) {
+      const tEnd = i < R.len ? R.t[at(i)] : R.t[at(i - 1)] + 0.01;
+      g.fillRect(X(runStart), M.t, X(tEnd) - X(runStart), ph); runStart = null;
+    }
+  }
+  g.globalAlpha = 1;
+
+  // series: min/max decimation per pixel column when dense, so peaks are never dropped
   g.lineWidth = 1.5; g.lineJoin = 'round'; g.lineCap = 'round';
   const dense = (i1 - i0) > pw * 1.5;
   P.ch.forEach((c, j) => {
@@ -354,6 +467,26 @@ function drawPanel(P, v, i0, i1) {
     }
     flush(); g.stroke();
   });
+
+  // events: session start/stop edges and numbered marks, at their sample's time
+  g.font = '10px system-ui,-apple-system,"Segoe UI",sans-serif'; g.textBaseline = 'top'; g.textAlign = 'left';
+  for (const e of EVENTS) {
+    const i = indexOfSeq(e.seq); if (i < 0) continue;
+    const t = R.t[at(i)]; if (t < v.t0 || t > v.t1) continue;
+    const px = Math.round(X(t)) + 0.5;
+    g.strokeStyle = e.type === 3 ? css['--ink'] : css['--rec'];
+    g.lineWidth = e.type === 3 ? 1.5 : 1;
+    g.setLineDash(e.type === 3 ? [] : [4, 3]);
+    g.beginPath(); g.moveTo(px, M.t); g.lineTo(px, M.t + ph); g.stroke();
+    g.setLineDash([]);
+    if (P.ch[0] === 0) { // labels on the top panel only
+      const lbl = e.type === 1 ? `s${e.session}` : e.type === 2 ? `ann ${e.ann}` : `M${e.n}`;
+      const tw = g.measureText(lbl).width + 6;
+      g.fillStyle = e.type === 3 ? css['--ink'] : css['--rec'];
+      g.fillRect(px + 1, M.t, tw, 13);
+      g.fillStyle = css['--surface']; g.fillText(lbl, px + 4, M.t + 1);
+    }
+  }
   g.restore();
   if (P.ch[0] === 6 && S.boot !== null && !S.distOk) {
     g.fillStyle = css['--ink2']; g.textAlign = 'center'; g.textBaseline = 'middle';
@@ -433,7 +566,7 @@ function updateStats(i0, i1) {
   $('mLost').textContent = tot ? `${S.lost} (${(100 * S.lost / tot).toFixed(2)} %)` : '–';
   $('mRssi').textContent = S.rssi === null ? '–' : S.rssi === 0 ? 'access point' : S.rssi + ' dBm';
   $('mOver').textContent = S.boot === null ? '–' : String(S.overruns);
-  updateCapture();
+  updateRecUI();
 }
 
 function updateConn() {
@@ -446,31 +579,36 @@ function updateConn() {
   $('connDot').style.background = `var(${color})`;
 }
 
-// ---- capture to CSV (recorder format) ----
-function updateCapture() {
-  if (!CAP.rows.length && !CAP.on) { $('capInfo').textContent = 'Not recording'; return; }
-  const r = CAP.rows, dur = r.length > 1 ? (r[r.length - 1][0] - r[0][0]) / 1e6 : 0;
-  const lost = (CAP.on ? S.lost : CAP.lostEnd) - CAP.lostAt;
-  $('capInfo').innerHTML = (CAP.on ? '<span class="rec">● Recording</span> · ' : 'Stopped · ') +
-    `${dur.toFixed(1)} s · ${r.length} samples · ${lost} lost`;
+// ---- recording controls (device-side state; the cane button does the same) ----
+function updateRecUI() {
+  const known = S.boot !== null && S.failures === 0;
+  $('rec').disabled = !known || REC.pending > 0;
+  $('rec').textContent = REC.on ? '■ Stop' : '● Start';
+  $('mark').disabled = !known || !REC.on;
+  $('recPill').hidden = !REC.on;
+  if (REC.on) {
+    const secs = S.lastSeq === null ? 0 : Math.max(0, S.lastSeq + 1 - REC.startSeq) * 0.01;
+    const ss = SESS.get(REC.session);
+    $('recText').textContent = `REC s${REC.session} · ${Math.floor(secs / 60)}:${(secs % 60).toFixed(1).padStart(4, '0')}`;
+    $('capInfo').innerHTML = `<span class="rec">● Recording</span> s${REC.session} · ${secs.toFixed(1)} s · ` +
+      `${ss ? ss.nMarks : 0} mark${ss && ss.nMarks === 1 ? '' : 's'}` +
+      (ss && !ss.capture ? ' · <span class="rec">not captured</span>' : '');
+  } else {
+    $('capInfo').textContent = S.boot === null ? '–' : 'Idle — press the cane button or Start';
+  }
 }
-$('rec').onclick = () => {
-  if (!CAP.on) { CAP.rows = []; CAP.lostAt = S.lost; CAP.on = true; $('rec').textContent = '■ Stop'; $('save').disabled = true; $('mark').disabled = false; }
-  else { CAP.on = false; CAP.lostEnd = S.lost; $('rec').textContent = '● Record'; $('save').disabled = !CAP.rows.length; $('mark').disabled = true; }
-  lastStats = 0; updateStats(0, 0);
-};
-$('mark').onclick = () => { if (CAP.on) CAP.mark = true; };
-$('save').onclick = () => {
-  if (!CAP.rows.length) return;
-  const t0 = CAP.rows[0][0];
-  const out = ['t_ms,ax_mg,ay_mg,az_mg,gx_mdps,gy_mdps,gz_mdps,dist_mm,event'];
-  for (const r of CAP.rows) out.push([Math.round((r[0] - t0) / 1000), ...r.slice(1)].join(','));
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([out.join('\n') + '\n'], {type:'text/csv'}));
-  const d = new Date(), p = x => String(x).padStart(2, '0');
-  a.download = `live_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.csv`;
-  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-};
+async function control(cmd) {
+  if (cmd !== 'mark') { // block Start/Stop until the state change shows up in the stream
+    REC.pending = performance.now() + 1500; REC.pendingFrom = REC.on; updateRecUI();
+  }
+  try { await fetch('control?cmd=' + cmd, {method:'POST'}); } catch (e) { REC.pending = 0; }
+}
+$('rec').onclick = () => control(REC.on ? 'stop' : 'start');
+$('mark').onclick = () => { if (REC.on) control('mark'); };
+$('caps').addEventListener('click', e => {
+  const a = e.target.closest('a'); if (!a) return;
+  e.preventDefault(); const ss = DONE[+a.dataset.i]; if (ss && ss.rows.length) download(ss);
+});
 
 // ---- controls ----
 function seg(id, attr, onPick) {
@@ -497,7 +635,7 @@ $('pause').onclick = togglePause;
 document.addEventListener('keydown', e => {
   if (e.target.closest && e.target.closest('button,input')) return;
   if (e.code === 'Space') { e.preventDefault(); togglePause(); }
-  else if (e.key === 'm' || e.key === 'M') $('mark').click();
+  else if ((e.key === 'm' || e.key === 'M') && !$('mark').disabled) $('mark').click();
 });
 
 // ---- main loop ----

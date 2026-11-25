@@ -10,10 +10,12 @@
 
 #include "LivePage.h"
 #include "LiveStream.h"
+#include "../cane/StatusLed.h"
 
 // Live IMU streaming firmware: samples the IMU at 100 Hz and serves a
 // real-time plotting dashboard over HTTP. Independent of the `cane` recorder
-// (no SD logging, no button); see README "Live dashboard".
+// (no SD logging); the push button drives recording sessions with the same
+// gestures, captured by the web page. See README "Live dashboard".
 //
 // Transport is HTTP polling of a sequence-numbered ring buffer, not a push
 // stream: each request is stateless, so a dropped connection costs nothing
@@ -25,6 +27,7 @@ namespace pins {
 constexpr uint8_t kSdCs = 5;
 constexpr uint8_t kI2cSda = 26;
 constexpr uint8_t kI2cScl = 25;
+constexpr uint8_t kButton = 12;
 constexpr uint8_t kLed = 32;
 }  // namespace pins
 
@@ -40,13 +43,14 @@ constexpr uint16_t kHttpPort = 80;
 ISM330DLCSensor imu(&Wire, ISM330DLC_ACC_GYRO_I2C_ADDRESS_LOW);
 ModulinoDistance distance;
 LiveStream stream(imu, distance);
+Button button(pins::kButton);
+StatusLed statusLed(pins::kLed);
 WebServer server(net::kHttpPort);
 
 namespace {
 uint32_t bootId = 0;           // lets clients detect a reboot (seq restarts at 0)
 bool apMode = false;
-unsigned long lastPollMs = 0;  // last /samples request, drives the LED
-constexpr unsigned long kClientActiveMs = 1000;
+uint32_t lastLedEventId = 0;   // last recording event the LED has signalled
 
 struct EnvConfig {
   String ssid;
@@ -121,11 +125,15 @@ void sendCommonHeaders() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
 }
 
-// GET /samples?since=<seq>
+// GET /samples?since=<seq>&ev=<event id>
 //
-// Plain-text response, one metadata line then one CSV row per sample:
-//   #boot=<hex>,first=<seq>,next=<seq>,cap=<n>,period_us=<us>,overruns=<n>,acq_max_us=<us>,rssi=<dBm>,dist=<0|1>
-//   <seq>,<t_us>,<ax_mg>,<ay_mg>,<az_mg>,<gx_mdps>,<gy_mdps>,<gz_mdps>,<dist_mm>
+// Plain-text response: one metadata line, then the recording events with
+// id > ev ('!' lines), then one CSV row per sample:
+//   #boot=<hex>,first=<seq>,next=<seq>,cap=<n>,period_us=<us>,overruns=<n>,acq_max_us=<us>,
+//    rssi=<dBm>,dist=<0|1>,rec=<0|1>,session=<n>,rec_start=<seq>,ev=<last event id>
+//   !<id>,<seq>,<type: 1 start|2 stop|3 mark>,<session>,<ann>
+//   <seq>,<t_us>,<ax_mg>,<ay_mg>,<az_mg>,<gx_mdps>,<gy_mdps>,<gz_mdps>,<dist_mm>,<rec>
+// Events are snapshotted before the samples, so every event's seq is < next.
 // Rows cover [first, next). first > since means samples were overwritten
 // before the client asked for them (lost). Without `since`, the whole
 // retained buffer is returned. When the request starts at the oldest
@@ -133,11 +141,17 @@ void sendCommonHeaders() {
 // sent, so the rows can start after `first`: clients must use each row's
 // seq, not `first`, to detect gaps.
 void handleSamples() {
-  lastPollMs = millis();
   // The response goes out as several small writes; with Nagle enabled each
   // one waits for the peer's (delayed, up to ~100 ms on macOS) ACK of the
   // previous one, which dominated the round-trip time.
   server.client().setNoDelay(true);
+
+  uint32_t evAfter = 0;
+  if (server.hasArg("ev")) evAfter = strtoul(server.arg("ev").c_str(), nullptr, 10);
+  static LiveEvent events[LiveStream::kEventCapacity];
+  const LiveStream::RecState rec = stream.recState();
+  if (evAfter > rec.lastEventId) evAfter = 0;  // previous boot
+  const size_t nEvents = stream.copyEvents(evAfter, events, LiveStream::kEventCapacity);
 
   const uint32_t next = stream.head();
   uint32_t from = 0;
@@ -156,27 +170,42 @@ void handleSamples() {
 
   static char buf[4096];  // 32 rows * <= ~105 chars + header
   int len = snprintf(buf, sizeof(buf),
-                     "#boot=%08lx,first=%lu,next=%lu,cap=%u,period_us=%lu,overruns=%lu,acq_max_us=%lu,rssi=%d,dist=%d\n",
+                     "#boot=%08lx,first=%lu,next=%lu,cap=%u,period_us=%lu,overruns=%lu,acq_max_us=%lu,rssi=%d,dist=%d,"
+                     "rec=%d,session=%lu,rec_start=%lu,ev=%lu\n",
                      static_cast<unsigned long>(bootId), static_cast<unsigned long>(from),
                      static_cast<unsigned long>(next), static_cast<unsigned>(LiveStream::kCapacity),
                      static_cast<unsigned long>(LiveStream::kSamplePeriodMs * 1000UL),
                      static_cast<unsigned long>(stream.overruns()),
                      static_cast<unsigned long>(stream.takeAcquireMaxUs()), rssi,
-                     stream.distanceReady() ? 1 : 0);
+                     stream.distanceReady() ? 1 : 0, rec.recording ? 1 : 0,
+                     static_cast<unsigned long>(rec.session), static_cast<unsigned long>(rec.startSeq),
+                     static_cast<unsigned long>(nEvents ? events[nEvents - 1].id : evAfter));
+  for (size_t i = 0; i < nEvents; i++) {
+    const LiveEvent &e = events[i];
+    len += snprintf(buf + len, sizeof(buf) - len, "!%lu,%lu,%d,%lu,%d\n",
+                    static_cast<unsigned long>(e.id), static_cast<unsigned long>(e.seq),
+                    static_cast<int>(e.type), static_cast<unsigned long>(e.session), e.ann);
+  }
   server.sendContent(buf, len);
 
   constexpr size_t kChunk = 32;
   static LiveSample chunk[kChunk];
   size_t n;
   while ((n = stream.copy(from, next, chunk, kChunk)) > 0) {
+    // A client that gave up mid-response (e.g. a fetch timeout after a
+    // reconnect) would otherwise keep this single-threaded server writing
+    // into a dead socket and stall every other request until the TCP
+    // send times out.
+    if (!server.client().connected()) break;
     len = 0;
     for (size_t i = 0; i < n; i++) {
       const LiveSample &s = chunk[i];
-      len += snprintf(buf + len, sizeof(buf) - len, "%lu,%lld,%ld,%ld,%ld,%ld,%ld,%ld,%d\n",
+      len += snprintf(buf + len, sizeof(buf) - len, "%lu,%lld,%ld,%ld,%ld,%ld,%ld,%ld,%d,%d\n",
                       static_cast<unsigned long>(s.seq), static_cast<long long>(s.tUs),
                       static_cast<long>(s.acc[0]), static_cast<long>(s.acc[1]),
                       static_cast<long>(s.acc[2]), static_cast<long>(s.gyro[0]),
-                      static_cast<long>(s.gyro[1]), static_cast<long>(s.gyro[2]), s.distMm);
+                      static_cast<long>(s.gyro[1]), static_cast<long>(s.gyro[2]), s.distMm,
+                      (s.flags & LiveStream::kFlagRecording) ? 1 : 0);
     }
     server.sendContent(buf, len);
   }
@@ -200,6 +229,22 @@ void handleInfo() {
   server.send(200, "application/json", json);
 }
 
+// POST /control?cmd=start|stop|mark - same actions as the push button
+// (a stop from the page carries annotation -1). Applied by the sampling task
+// on its next sample; the resulting state shows up in /samples.
+void handleControl() {
+  const String cmd = server.arg("cmd");
+  if (cmd == "start") stream.requestStart();
+  else if (cmd == "stop") stream.requestStop(-1);
+  else if (cmd == "mark") stream.requestMark();
+  else {
+    server.send(400, "text/plain", "cmd must be start, stop or mark");
+    return;
+  }
+  sendCommonHeaders();
+  server.send(202, "text/plain", "ok");
+}
+
 void handleRoot() {
   sendCommonHeaders();
   server.send_P(200, "text/html", kLivePage);
@@ -212,18 +257,25 @@ void setup() {
   Serial.println("\n[Live] SmartCane live IMU stream starting...");
   bootId = esp_random();
 
-  pinMode(pins::kLed, OUTPUT);
-  digitalWrite(pins::kLed, LOW);
+  // Same LED language as the recorder: 3 blinks at boot, a heartbeat flash
+  // every 30 s while idle, one blink per second while recording, a double
+  // blink on a mark, a triple blink on stop, solid only on a fault.
+  statusLed.begin();
+  statusLed.blinkBlocking(3, 100);
 
   Wire.begin(pins::kI2cSda, pins::kI2cScl);
   Modulino.begin(Wire);
 
   while (!stream.begin()) {
     Serial.println("[Live] ERROR: IMU init failed, retrying...");
-    digitalWrite(pins::kLed, HIGH);  // solid = fault, as in the recorder
+    statusLed.setFault(true);
+    statusLed.update();
     delay(1000);
   }
-  digitalWrite(pins::kLed, LOW);
+  statusLed.setFault(false);
+  statusLed.update();
+  button.begin();
+  stream.attachButton(button);
   stream.startTask();
 
   // SD is only needed for WiFi credentials; without it we fall back to AP mode.
@@ -261,13 +313,26 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/samples", HTTP_GET, handleSamples);
   server.on("/info", HTTP_GET, handleInfo);
+  server.on("/control", HTTP_POST, handleControl);
   server.onNotFound([] { server.send(404, "text/plain", "Not found"); });
   server.begin();
 }
 
 void loop() {
   server.handleClient();
-  // LED on while a dashboard is actively polling.
-  digitalWrite(pins::kLed, millis() - lastPollMs < kClientActiveMs ? HIGH : LOW);
+
+  // Feedback for new recording events, whether from the button or the page.
+  const LiveStream::RecState rec = stream.recState();
+  if (rec.lastEventId != lastLedEventId) {
+    LiveEvent ev[LiveStream::kEventCapacity];
+    const size_t n = stream.copyEvents(lastLedEventId, ev, LiveStream::kEventCapacity);
+    for (size_t i = 0; i < n; i++) {
+      if (ev[i].type == LiveEventType::Mark) statusLed.signal(StatusLed::Signal::EventBlink);
+      else if (ev[i].type == LiveEventType::Stop) statusLed.signal(StatusLed::Signal::StopBlink);
+    }
+    lastLedEventId = rec.lastEventId;
+  }
+  statusLed.setActive(rec.recording);
+  statusLed.update();
   delay(1);
 }

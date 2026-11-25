@@ -30,6 +30,7 @@ ButtonEvent Button::update() {
 
     if (stableState_) {
       pressStartMs_ = now;
+      pressEdgeMs_ = edgeMs;
       longPressFired_ = false;
     } else if (!longPressFired_) {
       if (clickPending_ && now - lastClickMs_ <= kDoubleClickMs) {
