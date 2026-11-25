@@ -115,6 +115,30 @@ Firmware logs all events with prefixes:
 See [Dataset/README.md](../Dataset/README.md) for the recording filename convention, the CSV column
 layout, and the `annY` annotation.
 
+## Live dashboard (`live`)
+
+A separate PlatformIO environment, independent of the recorder (no SD logging, no button), that streams the IMU over WiFi to a real-time plotting page:
+
+```bash
+pio run -e live -t upload
+```
+
+- **WiFi**: joins the network in `/.env` on the SD card (same file as above). If the card, the file or the network is unavailable, it starts its own access point **`SmartCane-Live`** (password `smartcane`, or `LIVE_AP_PASSWORD=...` in `/.env`, min. 8 chars) at `http://192.168.4.1`. Also announced as `http://smartcane.local` (mDNS). The ESP32 is 2.4 GHz only: a 5 GHz-only network shows up in the serial log as `wl_status 1` (SSID not found).
+- **Sampling**: 100 Hz (10 ms) on a dedicated FreeRTOS task (`vTaskDelayUntil`), with the same sensor configuration as the recorder (ISM330DLC ODR 104 Hz, ±2 g, ±2000 dps; distance held at its last reading, `-1` if none). HTTP handling can never delay a sample; late wake-ups are counted as *overruns*. The six axes are read in one 12-byte I2C burst (~2 ms) instead of the driver's `Get_X_Axes()`/`Get_G_Axes()`, which issue one transaction per byte (~8 ms per sample, measured), using the same conversion as the driver so values are bit-identical to the recorder's. Measured over 120 s on the device: 100.000 Hz, Δt SD 0.27 ms, 0 overruns, 0 lost samples.
+- **Transport**: HTTP polling, not a push stream, because the radio link can drop. The device keeps the last 1024 samples (~10.2 s) in a sequence-numbered ring buffer. The page asks for `/samples?since=<seq>` about every 100 ms, so after a dropout it resumes from the last sample it received. **An outage shorter than ~10 s loses no data**; anything longer loses only what was overwritten, which the page counts and draws as a break in the line, never interpolated.
+- **Time axis**: the device's microsecond timestamps, not packet arrival times, so WiFi jitter does not distort the plotted signal.
+- **Page**: accelerometer (g), gyroscope (°/s) and distance (mm) strip charts (5/10/30 s window, auto or full-scale y). A hover crosshair is shared across the charts. The page also shows per-channel window statistics (mean/SD/min/max, plus |a|) and link health: effective sample rate, Δt jitter, round-trip time, lost samples, RSSI and sampler overruns. **Record → Save CSV** downloads a capture in the recorder's CSV format (`t_ms,ax_mg,…,dist_mm,event`, with **Mark event** setting `event=1`), so it can go straight into the Analyzer. Keys: Space = pause, M = mark. `/?win=30` opens with a 30 s window.
+
+HTTP API, for scripts (e.g. `curl http://smartcane.local/samples`):
+
+| Route | Response |
+|---|---|
+| `GET /samples?since=<seq>` | `#boot=<hex>,first=<seq>,next=<seq>,cap=1024,period_us=10000,overruns=<n>,acq_max_us=<us>,rssi=<dBm>,dist=<0\|1>` then one row per sample: `seq,t_us,ax_mg,ay_mg,az_mg,gx_mdps,gy_mdps,gz_mdps,dist_mm`. Pass the previous `next` as `since`. `first > since` means samples were lost. A changed `boot` means the device rebooted and `seq` restarted. |
+| | `acq_max_us` is the longest single acquisition since the previous request. |
+| `GET /info` | JSON with the sensor configuration, buffer size, units and network mode |
+
+The `live` and `cane` environments flash the same board: to go back to recording, run `pio run -e cane -t upload`.
+
 ## Related: `distance_test`
 
 A separate, standalone project under `Firmware/src/distance_test/` — just the
