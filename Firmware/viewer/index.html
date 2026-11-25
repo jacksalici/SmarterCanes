@@ -4,11 +4,14 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SmartCane Viewer</title>
 <!--
-  PC-side live viewer for the `live` firmware. Open this file directly in a
-  browser (file://, no server needed) on a computer on the same network as the
-  cane; it connects to the cane's WebSocket (port 81, see LiveSocket.h) at the
-  host typed in the header (default smartcane.local, also ?host=<ip>).
-  Fully self-contained (no CDN), so it also works on the cane's own AP.
+  Live dashboard for the `live` firmware, in two ways from this one file:
+   - served by the cane at "/" (embedded gzipped into src/live/LivePage.h by
+     scripts/embed_viewer.py at build time), talking to that cane;
+   - opened directly from a computer (file://, no server needed), talking to
+     the cane whose address is typed in the header (default smartcane.local,
+     also ?host=<ip>). Handy for editing: reload instead of reflashing.
+  Data comes over the cane's WebSocket (port 81, see LiveSocket.h). Fully
+  self-contained (no CDN), so it also works on the cane's own AP.
 
   Besides the plots and recording sessions of the on-device page, it fuses
   accelerometer and gyroscope (Madgwick filter, no magnetometer) into an
@@ -179,9 +182,14 @@ const ASK = [];           // sessions waiting for a label, oldest first
 // ---- WebSocket stream ----
 let ws = null, retry = 0, retryTimer = 0;
 const DEFAULT_HOST = 'smartcane.local';
+// Served by the cane itself: talk to that cane (no address to type). Opened
+// as a local file (or from a dev server on this machine): ask for the address.
+const FROM_CANE = /^https?:$/.test(location.protocol) && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+if (FROM_CANE) $('host').closest('label').hidden = true;
 let HOST = (() => {
   const q = new URLSearchParams(location.search).get('host');
   if (q) return q;
+  if (FROM_CANE) return location.hostname;
   try { return localStorage.getItem('smartcane.host') || DEFAULT_HOST; } catch (e) { return DEFAULT_HOST; }
 })();
 $('host').value = HOST;

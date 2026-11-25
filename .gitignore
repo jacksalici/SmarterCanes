@@ -4,3 +4,6 @@
 *.log
 *.db
 **/.vscode/
+
+# generated from viewer/index.html by scripts/embed_viewer.py
+Firmware/src/live/LivePage.h

@@ -256,7 +256,9 @@ void handleControl() {
 
 void handleRoot() {
   sendCommonHeaders();
-  server.send_P(200, "text/html", kLivePage);
+  // The page (viewer/index.html) is stored gzipped; every browser accepts it.
+  server.sendHeader("Content-Encoding", "gzip");
+  server.send_P(200, "text/html", reinterpret_cast<const char *>(kLivePageGz), kLivePageGzLen);
 }
 }  // namespace
 
