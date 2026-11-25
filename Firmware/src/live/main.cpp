@@ -10,6 +10,7 @@
 
 #include "LivePage.h"
 #include "LiveStream.h"
+#include "LiveSocket.h"
 #include "../cane/StatusLed.h"
 
 // Live IMU streaming firmware: samples the IMU at 100 Hz and serves a
@@ -17,9 +18,10 @@
 // (no SD logging); the push button drives recording sessions with the same
 // gestures, captured by the web page. See README "Live dashboard".
 //
-// Transport is HTTP polling of a sequence-numbered ring buffer, not a push
-// stream: each request is stateless, so a dropped connection costs nothing
-// but latency, and the client resumes from the last sequence number it saw.
+// The page gets the stream over a WebSocket (LiveSocket, port 81): one
+// persistent connection, compact binary frames pushed 20 times a second, and
+// resume-by-sequence-number after any dropout. /samples serves the same ring
+// buffer as CSV over plain HTTP, for scripts.
 //
 // Build/upload: `pio run -e live -t upload`
 
@@ -46,6 +48,7 @@ LiveStream stream(imu, distance);
 Button button(pins::kButton);
 StatusLed statusLed(pins::kLed);
 WebServer server(net::kHttpPort);
+LiveSocket socket(stream);
 
 namespace {
 uint32_t bootId = 0;           // lets clients detect a reboot (seq restarts at 0)
@@ -159,7 +162,7 @@ void handleSamples() {
     from = strtoul(server.arg("since").c_str(), nullptr, 10);
     if (from > next) from = 0;  // client from a previous boot; bootId tells it to reset
   }
-  const uint32_t oldest = next > LiveStream::kCapacity ? next - LiveStream::kCapacity : 0;
+  const uint32_t oldest = LiveStream::oldestFor(next);
   if (from < oldest) from = oldest;
 
   const int rssi = apMode ? 0 : WiFi.RSSI();
@@ -168,7 +171,7 @@ void handleSamples() {
   server.setContentLength(CONTENT_LENGTH_UNKNOWN);
   server.send(200, "text/plain", "");
 
-  static char buf[4096];  // 32 rows * <= ~105 chars + header
+  static char buf[4096];  // header + up to 64 events, then 32 rows * <= ~105 chars
   int len = snprintf(buf, sizeof(buf),
                      "#boot=%08lx,first=%lu,next=%lu,cap=%u,period_us=%lu,overruns=%lu,acq_max_us=%lu,rssi=%d,dist=%d,"
                      "rec=%d,session=%lu,rec_start=%lu,ev=%lu\n",
@@ -191,7 +194,8 @@ void handleSamples() {
   constexpr size_t kChunk = 32;
   static LiveSample chunk[kChunk];
   size_t n;
-  while ((n = stream.copy(from, next, chunk, kChunk)) > 0) {
+  uint32_t firstSeq;
+  while ((n = stream.copy(from, next, chunk, kChunk, firstSeq)) > 0) {
     // A client that gave up mid-response (e.g. a fetch timeout after a
     // reconnect) would otherwise keep this single-threaded server writing
     // into a dead socket and stall every other request until the TCP
@@ -201,10 +205,13 @@ void handleSamples() {
     for (size_t i = 0; i < n; i++) {
       const LiveSample &s = chunk[i];
       len += snprintf(buf + len, sizeof(buf) - len, "%lu,%lld,%ld,%ld,%ld,%ld,%ld,%ld,%d,%d\n",
-                      static_cast<unsigned long>(s.seq), static_cast<long long>(s.tUs),
-                      static_cast<long>(s.acc[0]), static_cast<long>(s.acc[1]),
-                      static_cast<long>(s.acc[2]), static_cast<long>(s.gyro[0]),
-                      static_cast<long>(s.gyro[1]), static_cast<long>(s.gyro[2]), s.distMm,
+                      static_cast<unsigned long>(firstSeq + i), static_cast<long long>(s.tUs),
+                      static_cast<long>(LiveStream::toMg(s.accRaw[0])),
+                      static_cast<long>(LiveStream::toMg(s.accRaw[1])),
+                      static_cast<long>(LiveStream::toMg(s.accRaw[2])),
+                      static_cast<long>(LiveStream::toMdps(s.gyroRaw[0])),
+                      static_cast<long>(LiveStream::toMdps(s.gyroRaw[1])),
+                      static_cast<long>(LiveStream::toMdps(s.gyroRaw[2])), s.distMm,
                       (s.flags & LiveStream::kFlagRecording) ? 1 : 0);
     }
     server.sendContent(buf, len);
@@ -218,24 +225,26 @@ void handleInfo() {
   snprintf(json, sizeof(json),
            "{\"boot\":\"%08lx\",\"period_us\":%lu,\"capacity\":%u,\"odr_hz\":%.0f,"
            "\"acc_fs_g\":%.0f,\"gyro_fs_dps\":%.0f,\"units\":{\"acc\":\"mg\",\"gyro\":\"mdps\","
-           "\"dist\":\"mm\",\"t\":\"us\"},\"distance\":%s,\"mode\":\"%s\",\"ip\":\"%s\"}",
+           "\"dist\":\"mm\",\"t\":\"us\"},\"distance\":%s,\"mode\":\"%s\",\"ip\":\"%s\","
+           "\"ws_port\":%u}",
            static_cast<unsigned long>(bootId),
            static_cast<unsigned long>(LiveStream::kSamplePeriodMs * 1000UL),
            static_cast<unsigned>(LiveStream::kCapacity), LiveStream::kOdrHz,
            LiveStream::kAccFullScaleG, LiveStream::kGyroFullScaleDps,
            stream.distanceReady() ? "true" : "false", apMode ? "ap" : "sta",
-           (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str());
+           (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString().c_str(),
+           static_cast<unsigned>(LiveSocket::kPort));
   sendCommonHeaders();
   server.send(200, "application/json", json);
 }
 
-// POST /control?cmd=start|stop|mark - same actions as the push button
-// (a stop from the page carries annotation -1). Applied by the sampling task
+// POST /control?cmd=start|stop|mark[&ann=0|1|-1] - same actions as the push
+// button; ann is the dataset's stop annotation (default 0, normal). Applied by the sampling task
 // on its next sample; the resulting state shows up in /samples.
 void handleControl() {
   const String cmd = server.arg("cmd");
   if (cmd == "start") stream.requestStart();
-  else if (cmd == "stop") stream.requestStop(-1);
+  else if (cmd == "stop") stream.requestStop(static_cast<int8_t>(constrain(server.arg("ann").toInt(), -1, 1)));
   else if (cmd == "mark") stream.requestMark();
   else {
     server.send(400, "text/plain", "cmd must be start, stop or mark");
@@ -316,10 +325,19 @@ void setup() {
   server.on("/control", HTTP_POST, handleControl);
   server.onNotFound([] { server.send(404, "text/plain", "Not found"); });
   server.begin();
+  socket.begin(bootId);
 }
 
 void loop() {
   server.handleClient();
+
+  static int8_t rssi = 0;
+  static unsigned long lastRssiMs = 0;
+  if (millis() - lastRssiMs > 1000) {
+    lastRssiMs = millis();
+    rssi = apMode ? 0 : static_cast<int8_t>(WiFi.RSSI());
+  }
+  socket.loop(rssi);
 
   // Feedback for new recording events, whether from the button or the page.
   const LiveStream::RecState rec = stream.recState();
