@@ -274,6 +274,23 @@ void setup() {
   statusLed.begin();
   statusLed.blinkBlocking(3, 100);
 
+  // Holding the button through power-on skips the saved WiFi and starts the
+  // SmartCane-Live access point, for networks that isolate their clients.
+  // Wait for the release so it doesn't count as a recording click.
+  pinMode(pins::kButton, INPUT_PULLUP);
+  delay(20);
+#ifndef LIVE_FORCE_AP
+#define LIVE_FORCE_AP 0
+#endif
+  const bool buttonHeld = digitalRead(pins::kButton) == LOW;
+  const bool forceAp = LIVE_FORCE_AP || buttonHeld;
+  if (LIVE_FORCE_AP) Serial.println("[Live] LIVE_FORCE_AP set: access-point mode");
+  if (buttonHeld) {
+    Serial.println("[Live] Button held at boot: forcing access-point mode");
+    while (digitalRead(pins::kButton) == LOW) delay(10);
+    delay(50);
+  }
+
   Wire.begin(pins::kI2cSda, pins::kI2cScl);
   Modulino.begin(Wire);
 
@@ -298,7 +315,7 @@ void setup() {
     Serial.println("[Live] SD card unavailable, no WiFi credentials");
   }
 
-  if (connectStation(cfg)) {
+  if (!forceAp && connectStation(cfg)) {
     // Modem power-save adds 100+ ms of latency per packet; this is a
     // bench/demo mode, so trade power for responsiveness.
     WiFi.setSleep(false);
